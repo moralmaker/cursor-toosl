@@ -678,10 +678,26 @@ fn inference_tools(request: &pb::InferenceStreamRequest) -> Vec<ToolDefinition> 
             ToolDefinition {
                 name: tool.name.clone(),
                 description: tool.description.clone(),
-                parameters,
+                parameters: tool_parameters(parameters),
             }
         })
         .collect()
+}
+
+/// Cursor sends each tool schema as `{ "jsonSchema": { "type": "object", ... } }`.
+/// OpenAI Chat and Anthropic-compatible gateways require that object itself to be
+/// the schema, with `type` at the root.
+fn tool_parameters(parameters: serde_json::Value) -> serde_json::Value {
+    let Some(fields) = parameters.as_object() else {
+        return parameters;
+    };
+    if fields.len() != 1 {
+        return parameters;
+    }
+    match fields.get("jsonSchema") {
+        Some(schema) if schema.as_object().is_some() => schema.clone(),
+        _ => parameters,
+    }
 }
 
 fn inference_tool_calls(message: &pb::InferenceCoreMessage) -> Vec<ToolCallContent> {
@@ -829,7 +845,33 @@ fn prompt_metadata(
         use_dsv3_harness: false,
         agent_token_limit,
         self_identity_name,
+        agent_mode_configs: agent_mode_configs(),
+        use_new_plan_mode_prompts: None,
+        ask_question_config: Some(pb::RunInferenceAskQuestionConfig {
+            tool_name: "AskQuestion".into(),
+            auto_reject_first: false,
+        }),
     }
+}
+
+fn agent_mode_configs() -> Vec<pb::RunInferenceAgentModeConfig> {
+    [
+        ("agent", &["plan", "debug", "chat"][..]),
+        ("plan", &["agent"][..]),
+        ("chat", &["agent"][..]),
+        ("debug", &["agent"][..]),
+        ("triage", &["agent"][..]),
+        ("multitask", &["agent"][..]),
+    ]
+    .into_iter()
+    .map(|(mode_id, targets)| pb::RunInferenceAgentModeConfig {
+        mode_id: mode_id.into(),
+        enable_ask_question_tool: true,
+        switch_mode_tool_config: Some(pb::RunInferenceSwitchModeToolConfig {
+            target_modes: targets.iter().copied().map(str::to_string).collect(),
+        }),
+    })
+    .collect()
 }
 
 fn parse_context_tokens(value: &str) -> Option<i32> {
@@ -932,6 +974,27 @@ mod tests {
     }
 
     #[test]
+    fn prompt_metadata_sends_tool_decisions_for_plan_ask_and_debug() {
+        let metadata = prompt_metadata(None, None);
+        let plan = mode_config(&metadata, "plan");
+        let ask = mode_config(&metadata, "chat");
+        let debug = mode_config(&metadata, "debug");
+        assert!(plan.enable_ask_question_tool);
+        assert_eq!(switch_targets(plan), ["agent"]);
+        assert!(ask.enable_ask_question_tool);
+        assert_eq!(switch_targets(ask), ["agent"]);
+        assert!(debug.enable_ask_question_tool);
+        assert_eq!(switch_targets(debug), ["agent"]);
+        assert_eq!(
+            metadata
+                .ask_question_config
+                .as_ref()
+                .map(|config| config.tool_name.as_str()),
+            Some("AskQuestion")
+        );
+    }
+
+    #[test]
     fn prompt_metadata_uses_an_openai_compatible_family() {
         let model = pb::RequestedModel {
             model_id: "9d6cc56b55f933e8".into(),
@@ -953,6 +1016,64 @@ mod tests {
         assert!(!metadata.use_dsv3_harness);
         assert_eq!(metadata.reasoning_effort, "high");
         assert_eq!(metadata.agent_token_limit, 200_000);
+    }
+
+    #[test]
+    fn unwraps_cursor_json_schema_tool_parameters() {
+        let mut path = HashMap::new();
+        path.insert(
+            "type".into(),
+            pb::JsonValue {
+                kind: Some(pb::json_value::Kind::StringValue("string".into())),
+            },
+        );
+        let mut properties = HashMap::new();
+        properties.insert(
+            "path".into(),
+            pb::JsonValue {
+                kind: Some(pb::json_value::Kind::StructValue(pb::JsonStruct {
+                    fields: path,
+                })),
+            },
+        );
+        let mut schema = HashMap::new();
+        schema.insert(
+            "type".into(),
+            pb::JsonValue {
+                kind: Some(pb::json_value::Kind::StringValue("object".into())),
+            },
+        );
+        schema.insert(
+            "properties".into(),
+            pb::JsonValue {
+                kind: Some(pb::json_value::Kind::StructValue(pb::JsonStruct {
+                    fields: properties,
+                })),
+            },
+        );
+        let mut parameters = HashMap::new();
+        parameters.insert(
+            "jsonSchema".into(),
+            pb::JsonValue {
+                kind: Some(pb::json_value::Kind::StructValue(pb::JsonStruct {
+                    fields: schema,
+                })),
+            },
+        );
+        let request = pb::InferenceStreamRequest {
+            tools: vec![pb::InferenceAgentTool {
+                name: "Read".into(),
+                description: "read a file".into(),
+                parameters: Some(pb::JsonStruct { fields: parameters }),
+            }],
+            ..Default::default()
+        };
+
+        let tools = inference_tools(&request);
+
+        assert_eq!(tools[0].parameters["type"], "object");
+        assert_eq!(tools[0].parameters["properties"]["path"]["type"], "string");
+        assert!(tools[0].parameters.get("jsonSchema").is_none());
     }
 
     #[test]
@@ -1047,5 +1168,24 @@ mod tests {
             ),
             Some(262_144)
         );
+    }
+
+    fn mode_config<'a>(
+        metadata: &'a pb::RunInferencePromptModelMetadata,
+        mode_id: &str,
+    ) -> &'a pb::RunInferenceAgentModeConfig {
+        metadata
+            .agent_mode_configs
+            .iter()
+            .find(|config| config.mode_id == mode_id)
+            .unwrap_or_else(|| panic!("missing mode config {mode_id}"))
+    }
+
+    fn switch_targets(config: &pb::RunInferenceAgentModeConfig) -> Vec<&str> {
+        config
+            .switch_mode_tool_config
+            .as_ref()
+            .map(|config| config.target_modes.iter().map(String::as_str).collect())
+            .unwrap_or_default()
     }
 }

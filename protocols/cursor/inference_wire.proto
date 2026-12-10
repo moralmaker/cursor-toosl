@@ -157,6 +157,8 @@ message RunInferenceRunReady {
 // Cursor's local agent loop refuses a model when this message is absent.
 // vendor must be one of anthropic/openai/google/xai/zai/cursor/unknown, and
 // prompt_version must be one of latest/haiku/gpt5-codex/codex-cloud/cursor-0226/dsv3-1018/dsv3-1205.
+// Plan, Ask and Debug turns also require agent_mode_configs. mode_id is the
+// client's wire name: agent, chat, plan, debug, triage, multitask.
 message RunInferencePromptModelMetadata {
   string vendor = 1;
   string prompt_version = 2;
@@ -164,6 +166,24 @@ message RunInferencePromptModelMetadata {
   bool use_dsv3_harness = 31;
   int32 agent_token_limit = 32;
   string self_identity_name = 44;
+  repeated RunInferenceAgentModeConfig agent_mode_configs = 46;
+  optional bool use_new_plan_mode_prompts = 47;
+  optional RunInferenceAskQuestionConfig ask_question_config = 48;
+}
+
+message RunInferenceAgentModeConfig {
+  string mode_id = 1;
+  bool enable_ask_question_tool = 2;
+  RunInferenceSwitchModeToolConfig switch_mode_tool_config = 3;
+}
+
+message RunInferenceSwitchModeToolConfig {
+  repeated string target_modes = 1;
+}
+
+message RunInferenceAskQuestionConfig {
+  string tool_name = 1;
+  bool auto_reject_first = 2;
 }
 
 message RunInferenceInvocationResponse {
