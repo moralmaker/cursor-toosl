@@ -174,8 +174,8 @@ impl Provider for OpenAiChatProvider {
                         let id = tool.get("id").and_then(Value::as_str);
                         let function = tool.get("function").unwrap_or(&Value::Null);
                         let name = function.get("name").and_then(Value::as_str);
-                        let arguments = function.get("arguments").and_then(Value::as_str);
-                        for event in update_chat_tool(index, id, name, arguments, &mut tools) { yield event; }
+                        let arguments = chat_tool_argument_fragment(function);
+                        for event in update_chat_tool(index, id, name, arguments.as_deref(), &mut tools) { yield event; }
                     }
                 }
                 if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
@@ -184,6 +184,41 @@ impl Provider for OpenAiChatProvider {
             }
             if thinking_open { yield ModelEvent::ThinkingEnd; }
             if text_open { yield ModelEvent::TextEnd; }
+            if streamed_tools_need_argument_recovery(&body, &tools) && !cancellation.is_cancelled() {
+                match recover_chat_tool_calls(&client, &config, &body, &cancellation, recorder.as_ref()).await {
+                    Ok(Some(recovered)) => {
+                        tracing::debug!(
+                            tool_count = recovered.tools.len(),
+                            "OpenAI Chat recovered tool arguments from a non-streaming request"
+                        );
+                        if let Some(usage) = recovered.usage {
+                            final_usage = Some(match final_usage.take() {
+                                Some(mut existing) => {
+                                    existing += usage;
+                                    existing
+                                }
+                                None => usage,
+                            });
+                        }
+                        for (index, tool) in recovered.tools.into_iter().enumerate() {
+                            yield ModelEvent::ToolCallStart { index, call_id: tool.call_id.clone(), name: tool.name.clone() };
+                            if !tool.arguments.is_empty() {
+                                yield ModelEvent::ToolCallArgumentsDelta { index, delta: tool.arguments };
+                            }
+                            yield ModelEvent::ToolCallEnd { index };
+                        }
+                        if let Some(usage) = final_usage { yield ModelEvent::Usage(usage); }
+                        let finish = finish.or_else(|| saw_done_marker.then_some(FinishReason::ToolUse))
+                            .ok_or_else(|| Error::Provider("OpenAI Chat stream ended without finish_reason".into()))?;
+                        yield ModelEvent::Done(finish);
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "OpenAI Chat tool argument recovery failed");
+                    }
+                }
+            }
             for (index, tool) in &mut tools {
                 if !tool.started {
                     if tool.name.is_empty() {
@@ -392,7 +427,13 @@ fn update_chat_tool(
     }
 
     let mut events = Vec::new();
-    if !tool.started && !tool.call_id.is_empty() && !tool.name.is_empty() {
+    // Hold the call until arguments arrive. vLLM can emit only the function name
+    // for a large tool call, and starting it now would commit empty arguments.
+    if !tool.started
+        && !tool.call_id.is_empty()
+        && !tool.name.is_empty()
+        && tool.arguments_present()
+    {
         tool.started = true;
         events.push(ModelEvent::ToolCallStart {
             index,
@@ -406,6 +447,138 @@ fn update_chat_tool(
         events.push(ModelEvent::ToolCallArgumentsDelta { index, delta });
     }
     events
+}
+
+fn chat_tool_argument_fragment(function: &Value) -> Option<String> {
+    match function.get("arguments") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(value) if !value.is_null() => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn streamed_tools_need_argument_recovery(
+    body: &Value,
+    tools: &BTreeMap<usize, ChatToolState>,
+) -> bool {
+    !tools.is_empty()
+        && tools
+            .values()
+            .all(|tool| !tool.arguments_present() && tool_requires_arguments(body, &tool.name))
+}
+
+fn tool_requires_arguments(body: &Value, name: &str) -> bool {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool.get("function"))
+        .any(|function| {
+            function.get("name").and_then(Value::as_str) == Some(name)
+                && function
+                    .pointer("/parameters/required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|required| !required.is_empty())
+        })
+}
+
+struct RecoveredChatTools {
+    tools: Vec<ChatToolState>,
+    usage: Option<Usage>,
+}
+
+async fn recover_chat_tool_calls(
+    client: &reqwest::Client,
+    config: &crate::config::ProviderConfig,
+    body: &Value,
+    cancellation: &tokio_util::sync::CancellationToken,
+    recorder: Option<&CallRecorder>,
+) -> Result<Option<RecoveredChatTools>> {
+    let mut recovery_body = body.clone();
+    let object = recovery_body
+        .as_object_mut()
+        .ok_or_else(|| Error::Provider("OpenAI Chat request body is not an object".into()))?;
+    object.insert("stream".into(), Value::Bool(false));
+    object.remove("stream_options");
+    let attempt = super::attempt::send_once(
+        "OpenAI Chat",
+        || {
+            client
+                .post(&config.request_url)
+                .bearer_auth(&config.api_key)
+                .headers(config.custom_headers.clone())
+                .json(&recovery_body)
+        },
+        cancellation,
+        None,
+    )
+    .await?;
+    let Attempt::Response(response) = attempt else {
+        return Ok(None);
+    };
+    let bytes = response.bytes().await?;
+    if let Some(recorder) = recorder {
+        recorder.response_chunk(&bytes).await?;
+    }
+    let value: Value = serde_json::from_slice(&bytes)?;
+    if let Some(error) = provider_event_error("OpenAI Chat", &value) {
+        return Err(error);
+    }
+    let tools = completion_tool_calls(&value);
+    if tools.is_empty() {
+        return Ok(None);
+    }
+    let usage = value
+        .get("usage")
+        .filter(|usage| !usage.is_null())
+        .map(openai_usage);
+    Ok(Some(RecoveredChatTools { tools, usage }))
+}
+
+fn completion_tool_calls(value: &Value) -> Vec<ChatToolState> {
+    value
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            let function = tool.get("function")?;
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if name.is_empty() {
+                return None;
+            }
+            let arguments = chat_tool_argument_fragment(function).unwrap_or_default();
+            if !arguments_present(&arguments) {
+                return None;
+            }
+            Some(ChatToolState {
+                call_id: tool
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call-{}", name)),
+                name: name.to_string(),
+                arguments,
+                emitted_arguments: 0,
+                started: false,
+            })
+        })
+        .collect()
+}
+
+fn arguments_present(arguments: &str) -> bool {
+    let arguments = arguments.trim();
+    !arguments.is_empty() && arguments != "{}" && arguments != "null"
+}
+
+impl ChatToolState {
+    fn arguments_present(&self) -> bool {
+        arguments_present(&self.arguments)
+    }
 }
 
 fn merge_chat_fragment(target: &mut String, fragment: &str) {
@@ -439,6 +612,178 @@ pub(crate) fn openai_usage(value: &Value) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn tool_call_waits_for_required_arguments_before_it_starts() {
+        let mut tools = BTreeMap::new();
+        let events = update_chat_tool(0, Some("call-1"), Some("CreatePlan"), None, &mut tools);
+        assert!(events.is_empty());
+        let events = update_chat_tool(
+            0,
+            None,
+            None,
+            Some("{\"plan\":\"# Title\\n\\nDo the work.\"}"),
+            &mut tools,
+        );
+        assert!(matches!(
+            events.first(),
+            Some(ModelEvent::ToolCallStart { name, .. }) if name == "CreatePlan"
+        ));
+        assert!(matches!(
+            events.get(1),
+            Some(ModelEvent::ToolCallArgumentsDelta { delta, .. }) if delta.contains("# Title")
+        ));
+    }
+
+    #[test]
+    fn empty_required_tool_call_is_recovered_from_the_completed_message() {
+        let body = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "CreatePlan",
+                    "parameters": {"type": "object", "required": ["plan"]}
+                }
+            }]
+        });
+        let mut tools = BTreeMap::new();
+        update_chat_tool(0, Some("call-1"), Some("CreatePlan"), None, &mut tools);
+        assert!(streamed_tools_need_argument_recovery(&body, &tools));
+
+        let completed = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "id": "call-recovered",
+                        "function": {
+                            "name": "CreatePlan",
+                            "arguments": {"plan": "# Title\n\nDo the work.", "name": "short"}
+                        }
+                    }]
+                }
+            }]
+        });
+        let recovered = completion_tool_calls(&completed);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].name, "CreatePlan");
+        assert!(recovered[0].arguments.contains("# Title"));
+        assert!(recovered[0].arguments_present());
+    }
+
+    #[test]
+    fn tool_calls_that_already_have_arguments_stay_on_the_stream() {
+        let body = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "Shell",
+                    "parameters": {"type": "object", "required": ["command"]}
+                }
+            }]
+        });
+        let mut tools = BTreeMap::new();
+        update_chat_tool(
+            0,
+            Some("call-1"),
+            Some("Shell"),
+            Some("{\"command\":\"pwd\"}"),
+            &mut tools,
+        );
+        assert!(!streamed_tools_need_argument_recovery(&body, &tools));
+    }
+
+    #[test]
+    fn a_tool_without_required_arguments_can_finish_empty() {
+        let body = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "Ping",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }]
+        });
+        let mut tools = BTreeMap::new();
+        update_chat_tool(0, Some("call-1"), Some("Ping"), None, &mut tools);
+        assert!(!streamed_tools_need_argument_recovery(&body, &tools));
+    }
+
+    #[tokio::test]
+    async fn argument_recovery_requests_the_completed_message() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 4096];
+            let header_end = loop {
+                let read = socket.read(&mut buf).await.unwrap();
+                if read == 0 {
+                    break 0;
+                }
+                request.extend_from_slice(&buf[..read]);
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let header = String::from_utf8_lossy(&request[..header_end]);
+            let length = header
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while request.len() < header_end + length {
+                let read = socket.read(&mut buf).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+            }
+            let _ = request_tx.send(String::from_utf8_lossy(&request).into_owned());
+            let body = br##"{"choices":[{"message":{"tool_calls":[{"id":"call-plan","function":{"name":"CreatePlan","arguments":"{\"plan\":\"# Title\"}"}}]}}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}"##;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+        let recovered = recover_chat_tool_calls(
+            &reqwest::Client::new(),
+            &crate::config::ProviderConfig {
+                kind: crate::config::ProviderKind::OpenAiChat,
+                request_url: format!("http://{address}"),
+                api_key: "test-key".into(),
+                custom_headers: reqwest::header::HeaderMap::new(),
+                max_output_tokens: None,
+                request_timeout: std::time::Duration::from_secs(5),
+                allowed_body_fields: None,
+            },
+            &json!({
+                "model": "test",
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "messages": []
+            }),
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(recovered.tools[0].name, "CreatePlan");
+        assert!(recovered.tools[0].arguments.contains("# Title"));
+        assert_eq!(recovered.usage.unwrap().output_tokens, Some(5));
+        let request = request_rx.await.unwrap();
+        assert!(request.contains("\"stream\":false"));
+        assert!(!request.contains("stream_options"));
+    }
 
     #[test]
     fn observed_tool_calls_outrank_ordinary_stop_reasons() {
